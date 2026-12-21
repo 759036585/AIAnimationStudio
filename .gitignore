@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+backend/.venv/
+.pytest_cache/
+*.egg-info/
+
+# 数据与媒体
+data/*.db
+data/*.db-wal
+data/*.db-shm
+media/**
+!media/.gitkeep
+
+# 前端
+frontend/node_modules/
+frontend/dist/
+
+# 环境
+.env
+*.log
+.DS_Store
