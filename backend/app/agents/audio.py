@@ -36,6 +36,7 @@ class AudioAgent(BaseAgent):
 
         voice_id = (character.voice_id if character else "") or "zh_narrator"
         ctx.log(f"{shot.id} 配音：{shot.dialogue[:24]}…")
+        await ctx.checkpoint()  # TTS IO 前释放写锁
         result = await providers.audio.synthesize(
             text=shot.dialogue, voice_id=voice_id, emotion=shot.emotion,
             duration=shot.duration, out_name=f"{shot.id}_audio",

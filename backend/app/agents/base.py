@@ -25,6 +25,7 @@ class BaseAgent:
                        skill: str | None = None, max_tokens: int = 4000,
                        temperature: float = 0.8) -> dict:
         """调用 LLM 并要求返回 JSON；真实模型失败时按配置降级到 Mock。"""
+        await ctx.checkpoint()  # 网络 IO 前释放 SQLite 写锁
         started = time.perf_counter()
         result = await self.llm.complete_json(
             system=skill or self.skill,

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import subprocess
@@ -18,6 +19,7 @@ from app.core.ids import short_id
 from app.models import Episode, RenderJob, Shot
 from app.providers.registry import providers
 from app.prompts.skills import EDITOR
+from app.services.media_tools import ffmpeg_bin
 from app.services import storage
 from app.services.task_engine import PermanentError, Step, TaskContext
 
@@ -45,6 +47,25 @@ def build_srt(shots: list[Shot]) -> str:
             lines.append("")
         cursor += shot.duration
     return "\n".join(lines)
+
+
+def mux_shot_command(ffmpeg_exe: str, video: Path, audio: Path | None, target: Path) -> list[str]:
+    """单镜头合成命令：画面 + 配音 → 统一编码的分段 mp4。
+
+    有配音时用 apad 把音轨补成无限长，配合 -shortest 以视频长度为准：
+    配音短则自动补静音、长则截断，因此不必先探测两边时长。
+    无配音时塞一条静音轨，保证每个分段都有音轨，否则 concat 后整片声道不一致。
+    """
+    cmd = [ffmpeg_exe, "-y", "-i", str(video)]
+    if audio:
+        cmd += ["-i", str(audio)]
+    else:
+        cmd += ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
+    cmd += ["-vf", "setsar=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", "24",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2"]
+    if audio:
+        cmd += ["-af", "apad"]
+    return cmd + ["-shortest", str(target)]
 
 
 def build_preview_html(episode: Episode, project_name: str, shots: list[Shot], ffmpeg_ok: bool) -> str:
@@ -111,7 +132,8 @@ class EditorAgent(BaseAgent):
         srt = build_srt(shots)
         srt_uri = await storage.write_text(f"episodes/{episode.id}/{episode.id}.srt", srt)
 
-        ffmpeg_ok = bool(shutil.which(settings.ffmpeg_path))
+        ffmpeg_exe = ffmpeg_bin()
+        ffmpeg_ok = bool(ffmpeg_exe)
         real_clips = all(not s.video_uri.endswith(".svg") for s in shots) and all(
             (storage.url_to_path(s.video_uri) or Path()).exists() for s in shots)
         mode = "ffmpeg" if (ffmpeg_ok and real_clips) else "preview"
@@ -121,21 +143,40 @@ class EditorAgent(BaseAgent):
 
         if mode == "ffmpeg":
             out_path = settings.media_path / "episodes" / episode.id
-            out_path.mkdir(parents=True, exist_ok=True)
-            list_file = out_path / "concat.txt"
-            lines = []
-            for s in shots:
-                p = storage.url_to_path(s.video_uri)
-                if p:
-                    lines.append(f"file '{p.as_posix()}'")
-            list_file.write_text("\n".join(lines), encoding="utf-8")
+            seg_dir = out_path / "segments"
+            seg_dir.mkdir(parents=True, exist_ok=True)
             target = out_path / f"{episode.id}.mp4"
-            cmd = [settings.ffmpeg_path, "-y", "-f", "concat", "-safe", "0", "-i", str(list_file),
-                   "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", "24", str(target)]
             try:
-                subprocess.run(cmd, check=True, capture_output=True, timeout=1800)
+                # 逐镜头先把配音混进画面并统一编码，再 concat -c copy 无损拼接。
+                # 直接拼接原始素材会丢掉整条音轨，成片是哑的。
+                lines = []
+                for s in shots:
+                    video = storage.url_to_path(s.video_uri)
+                    audio = storage.url_to_path(s.audio_uri) if s.audio_uri else None
+                    if audio is not None and not audio.exists():
+                        audio = None
+                    seg = seg_dir / f"{s.id}.mp4"
+                    cmd = mux_shot_command(ffmpeg_exe, video, audio, seg)
+                    # ffmpeg 可能跑很久：先提交事务释放 SQLite 写锁，再丢线程池，
+                    # 避免同步 subprocess 阻塞事件循环。
+                    await ctx.checkpoint()
+                    await asyncio.to_thread(subprocess.run, cmd, check=True,
+                                            capture_output=True, timeout=1800)
+                    lines.append(f"file '{seg.as_posix()}'")
+                    report["muxed_audio"] = report.get("muxed_audio", 0) + (1 if audio else 0)
+                list_file = out_path / "concat.txt"
+                list_file.write_text("\n".join(lines), encoding="utf-8")
+                cmd = [ffmpeg_exe, "-y", "-f", "concat", "-safe", "0", "-i", str(list_file),
+                       "-c", "copy", str(target)]
+                await ctx.checkpoint()
+                await asyncio.to_thread(subprocess.run, cmd, check=True,
+                                        capture_output=True, timeout=1800)
                 out_uri = f"/media/episodes/{episode.id}/{target.name}"
                 report["command"] = " ".join(cmd)
+            except subprocess.CalledProcessError as exc:
+                # 只有返回码没法排查，把 ffmpeg 的 stderr 留下来
+                report["ffmpeg_error"] = (exc.stderr or b"").decode("utf-8", "replace")[-1500:]
+                mode = "preview"
             except Exception as exc:  # noqa: BLE001
                 report["ffmpeg_error"] = str(exc)[:500]
                 mode = "preview"
@@ -154,6 +195,7 @@ class EditorAgent(BaseAgent):
         manifest_uri = await storage.write_text(
             f"episodes/{episode.id}/manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
 
+        await ctx.checkpoint()  # 封面生成 IO 前释放写锁
         cover = await providers.image.generate(
             prompt=f"{ctx.project.name} 第{episode.index}集 封面 · {episode.title}",
             negative_prompt="", size="1080x1920", out_name=f"{episode.id}_cover",

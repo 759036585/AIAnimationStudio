@@ -46,6 +46,7 @@ class VideoAgent(BaseAgent):
         ctx.log(f"生成镜头 {shot.id} 第 {attempt} 次（{shot.duration}s）")
 
         prompt = build_prompt(shot, ctx.project.visual_style, attempt)
+        await ctx.checkpoint()  # 同时把 GENERATING 状态落库，再进入长耗时生成
         result = await providers.video.generate(
             prompt=prompt,
             reference_images=shot.reference_assets,
