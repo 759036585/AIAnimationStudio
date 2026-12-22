@@ -52,6 +52,7 @@ class CharacterAgent(BaseAgent):
                 prompt=item.get("prompt", ""), negative_prompt=item.get("negative_prompt", ""),
                 voice_id=VOICE_PRESETS[i % len(VOICE_PRESETS)], status="APPROVED", locked=True,
             )
+            await ctx.checkpoint()  # 生图 IO 前释放写锁（循环内每轮都要）
             img = await providers.image.generate(
                 prompt=char.prompt, negative_prompt=char.negative_prompt,
                 size="768x1024", out_name=f"{cid}_REF_01",

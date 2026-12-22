@@ -45,6 +45,7 @@ class SceneAgent(BaseAgent):
                 description=item.get("description", ""), prompt=item.get("prompt", ""),
                 lighting=item.get("lighting", ""), props=item.get("props", []), status="APPROVED",
             )
+            await ctx.checkpoint()  # 生图 IO 前释放写锁（循环内每轮都要）
             img = await providers.image.generate(
                 prompt=scene.prompt, negative_prompt="人物, 文字", size="1280x720",
                 out_name=f"{sid}_REF_01",

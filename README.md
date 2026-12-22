@@ -185,23 +185,41 @@ DATABASE_URL=sqlite+aiosqlite:///./data/studio.db
 
 把 `LLM_PROVIDER=openai` + `LLM_BASE_URL` + `LLM_API_KEY` + `LLM_MODEL` 指向任意 OpenAI 兼容服务即可（OpenAI / DeepSeek / Qwen / 本地 vLLM）。所有 Agent 的 prompt 与 JSON Schema 已就绪。
 
-### 5.2 视频（三处补全）
+### 5.2 视频（火山方舟 Seedance，已实现）
 
-在 [backend/app/providers/video.py](backend/app/providers/video.py) 的 `RemoteVideoProvider.generate()` 中实现：
+`VIDEO_PROVIDER=openai` 时走 [backend/app/providers/video.py](backend/app/providers/video.py) 的 `ArkVideoProvider`，已完整实现三步：
 
-```python
-submit()    # POST 创建任务 → 拿 generation_id
-poll()      # 轮询直到 succeeded，读取视频 URL
-download()  # 下载到 media/shots/ 并返回 /media/... 路径
+```
+submit()    POST /contents/generations/tasks        → 拿任务 id
+poll()      GET  /contents/generations/tasks/{id}   → 直到 succeeded
+download()  content.video_url（24h 有效）→ 落盘 media/shots/*.mp4
 ```
 
-业务代码、重试、成本、质检、剪辑**完全不用改**。
+- `VIDEO_RESOLUTION=720p`（2.0-fast 仅支持 480p/720p），`VIDEO_GENERATE_AUDIO=false`（项目另有独立配音，避免双音轨）
+- 镜头时长自动规整到模型允许的 **4–15 秒整数**
+- `reference_assets` 中的角色/场景参考图会转为 base64 data URI 作为**首帧图**，用于人物一致性；SVG 占位图不能作首帧，会自动退化为文生视频并记日志
 
-### 5.3 图像 / TTS
+### 5.3 图像 / TTS（火山方舟，已实现）
 
-`providers/image.py`、`providers/audio.py` 中替换 `generate` / `synthesize` 实现即可，接口签名保持不变。
+- 图像：`ArkImageProvider` → `POST /images/generations`（Seedream），负向提示词自动并入 prompt，签名 URL 立刻落盘
+- 配音：`ArkAudioProvider` → `POST /contents/generations`（Seed-Audio 同步接口，**不是** OpenAI 的 `/audio/speech`）。音色用 `speaker://<音色ID>` 引用，`VOICES` 表把项目的 `zh_male_calm` 等预设映射到火山音色；台词塞不进镜头时长时自动提速
 
-### 5.4 成本单价
+> 三个媒体通道失败都会抛出带供应商原文的 `ProviderError`，**不会静默退回 Mock 冒充真实产出**。
+
+### 5.4 开通模型与连通性自检
+
+`/models` 能列出某个模型 **≠ 已开通**。未开通会返回 `ModelNotOpen`，需先在方舟控制台「模型开通管理」开通。
+
+开通后跑一遍自检，确认四个通道真正可用（图像/音频/视频真实计费，视频默认跳过）：
+
+```bash
+cd backend
+.venv/Scripts/python.exe ../scripts/check_providers.py                # LLM + 图像 + 音频
+.venv/Scripts/python.exe ../scripts/check_providers.py --with-video   # 含视频（数分钟）
+.venv/Scripts/python.exe ../scripts/check_providers.py --only image   # 只测某一个
+```
+
+### 5.5 成本单价
 
 `COST_*` 系列环境变量为 Mock 单价，接入真实供应商后按其账单单位配置，`production_costs` 会按实际调用量累加。
 
@@ -214,8 +232,8 @@ download()  # 下载到 media/shots/ 并返回 /media/... 路径
 | LangGraph 编排 | 任务图 + 持久化状态机（`services/task_engine.py`） | 同等能力：有状态、可暂停、可恢复、可重试。Agent 与工作流已解耦，替换为 LangGraph 只需改引擎适配层 |
 | Celery + Redis 队列 | 进程内调度 + DB 轮询 | 单机零依赖；接口一致（`enqueue` / `Step`），多机可换 Celery |
 | PostgreSQL | 默认 SQLite（WAL），支持 PG | `DATABASE_URL` 切换即可，模型使用通用 JSON 类型 |
-| 视频模型 | Mock 分镜帧 + 真实适配器骨架 | **未接入真实视频生成**，接入方式见 5.2 |
-| FFmpeg 剪辑 | 有真实素材时自动调用；否则输出预览包 | **绝不伪造 MP4**，`render_report.mode` 明确标注 |
+| 视频模型 | Mock 分镜帧 / 火山方舟 Seedance | 真实生成见 5.2，含首帧参考图、轮询与落盘 |
+| FFmpeg 剪辑 | 逐镜头混流（配音补静音/截断）后无损拼接；无素材时输出预览包 | **绝不伪造 MP4**，`render_report.mode` 明确标注 |
 | 视觉模型审核 | 规则引擎（结构/一致性/时长/引用） | 视觉一致性复核需接入 VLM，接口已预留 |
 | 发布 | 只生成素材包 | 需人工确认授权，系统不对外发布 |
 
@@ -260,7 +278,7 @@ download()  # 下载到 media/shots/ 并返回 /media/... 路径
 
 ## 9. 已知限制 / 下一步
 
-1. **真实视频生成未接入**（Provider 骨架已就绪）——这是唯一阻断"真成片"的环节
+1. **真实媒体依赖方舟模型开通**——图像/视频/音频适配已实现，未开通时返回 `ModelNotOpen`，可用 `scripts/check_providers.py` 自检
 2. 视觉一致性审核为规则级，建议接入 VLM 做人物/服装/场景比对
 3. 进程内调度适合单机批量；多机部署请将 `task_engine` 替换为 Celery/Redis（`Step` 结构可直接映射）
 4. 尚无用户体系与权限（单租户内网使用）
@@ -274,9 +292,9 @@ download()  # 下载到 media/shots/ 并返回 /media/... 路径
 - [x] 自动拆解约 20–30 个镜头（默认 24）
 - [x] 生成 2–4 个主要人物参考资产
 - [x] 生成 2–3 个场景资产
-- [x] 自动生成视频镜头（Mock 分镜帧；真实模型待接入）
-- [x] 自动生成角色配音（可播放 WAV；真实 TTS 待接入）
-- [x] 自动合成约 3 分钟成片（预览包 + 字幕；真实素材下走 ffmpeg）
+- [x] 自动生成视频镜头（Mock 分镜帧；Seedance 真实 MP4 已接入）
+- [x] 自动生成角色配音（Mock WAV；Seed-Audio 真实配音已接入，含音色映射与语速自适应）
+- [x] 自动合成约 3 分钟成片（预览包 + 字幕；真实素材下输出带配音的 MP4，ffmpeg 由 imageio-ffmpeg 自带）
 - [x] 自动检查人物一致性（规则级：引用完整性、资产绑定）
 - [x] 自动统计实际生产费用
 - [x] 能定位失败镜头并重新生成

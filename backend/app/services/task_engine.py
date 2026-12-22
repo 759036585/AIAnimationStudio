@@ -95,6 +95,24 @@ class TaskContext:
         await record_cost(self.session, self.project_id, category, amount,
                           episode_id=self.task.episode_id, task_id=self.task.id, note=note)
 
+    async def checkpoint(self) -> None:
+        """长耗时 IO（LLM / 生图 / 生视频 / 渲染）之前必须调用。
+
+        SQLite 的写锁是库级互斥的（WAL 只让读写不互斥，写与写依然串行）。
+        一旦在某个连接上执行过 INSERT/UPDATE 而事务尚未 COMMIT，该连接就持有
+        全库写锁；此时若去等待几十秒的网络 IO，其余并发任务会在 busy_timeout
+        之后集体抛出 ``sqlite3.OperationalError: database is locked``。
+
+        这里主动提交，把写锁持有时间压缩到纯 DB 操作的几毫秒内。
+        SessionLocal 配置了 expire_on_commit=False，提交后 ORM 对象属性仍可直接
+        读写，后续修改会在 run_task 退出时再次提交。
+
+        代价是失去单任务整体原子性：已落库的模型调用/成本记录会保留（这本就是
+        期望行为），业务产出靠各 Agent 自身的幂等逻辑（重做前删除、按 id 复用）
+        保证可重试。
+        """
+        await self.session.commit()
+
 
 # --------------------------------------------------------------------------- 入队
 def build_idem(task_type: str, project_id: str, episode_id: str, shot_id: str, idem: str) -> str:
@@ -136,6 +154,7 @@ class TaskEngine:
     def __init__(self) -> None:
         self._sems: dict[str, asyncio.Semaphore] = {}
         self._inflight: set[str] = set()
+        self._tasks: set[asyncio.Task] = set()
         self._dispatcher: asyncio.Task | None = None
         self._stopping = False
         self._wake = asyncio.Event()
@@ -196,7 +215,10 @@ class TaskEngine:
                 picked = await self._pick_due()
                 for task_id, category in picked:
                     self._inflight.add(task_id)
-                    asyncio.create_task(self._run_with_sem(task_id, category))
+                    # 持有引用，避免协程被 GC 提前回收；异常在 _run_with_sem 内兜底
+                    spawned = asyncio.create_task(self._run_with_sem(task_id, category))
+                    self._tasks.add(spawned)
+                    spawned.add_done_callback(self._tasks.discard)
                 if not picked:
                     try:
                         await asyncio.wait_for(self._wake.wait(), timeout=2.0)
@@ -235,15 +257,49 @@ class TaskEngine:
         try:
             async with self._sem(category):
                 await self.run_task(task_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # create_task 派生的协程若没人 retrieve 异常，只会刷一条
+            # "Task exception was never retrieved"，任务则永久卡在 RUNNING，
+            # 既不再被调度（只挑 PENDING），也不会触发重试。这里统一兜底。
+            logger.exception("任务 %s 执行期异常：%s", task_id, exc)
+            await self._rescue(task_id, exc)
         finally:
             self._inflight.discard(task_id)
+            self.kick()
+
+    async def _rescue(self, task_id: str, exc: Exception) -> None:
+        """把仍停留在 RUNNING 的任务拨回待重试 / 失败态，避免流水线僵死。"""
+        try:
+            async with session_scope() as s:
+                task = await s.get(AgentTask, task_id)
+                if task is None or task.status != "RUNNING":
+                    return
+                task.error = str(exc)[:2000]
+                task.updated_at = datetime.now(timezone.utc)
+                if task.attempt >= task.max_attempts:
+                    task.status = "FAILED"
+                    task.finished_at = datetime.now(timezone.utc)
+                    await log_event(s, task.project_id, task.task_type,
+                                    f"任务失败（已重试 {task.attempt} 次）：{str(exc)[:160]}",
+                                    level="error")
+                else:
+                    backoff = settings.retry_backoff_seconds * (2 ** max(0, task.attempt - 1))
+                    task.status = "PENDING"
+                    task.available_at = datetime.now(timezone.utc) + timedelta(seconds=backoff)
+                    await log_event(s, task.project_id, task.task_type,
+                                    f"任务异常，{backoff}s 后重试：{str(exc)[:160]}", level="warning")
+        except Exception:  # noqa: BLE001
+            logger.exception("任务 %s 状态修复失败", task_id)
 
     # ---- 单任务执行 ----
     async def run_task(self, task_id: str) -> None:
         from app.agents.registry import get_handler
 
+        # 阶段一：独立短事务领取任务，退出即 COMMIT 释放写锁。
+        # 条件 UPDATE 保证同一任务不会被重复执行。
         async with session_scope() as s:
-            # 条件领取，避免重复执行
             res = await s.execute(
                 update(AgentTask).where(AgentTask.id == task_id, AgentTask.status == "PENDING")
                 .values(status="RUNNING", attempt=AgentTask.attempt + 1,
@@ -251,7 +307,14 @@ class TaskEngine:
             )
             if res.rowcount == 0:
                 return
+
+        # 阶段二：业务执行。领取事务已提交，此处只剩读快照（WAL 下读不阻塞写），
+        # handler 内部的写操作集中在 LLM/生成调用之后，且每次长 IO 前都会
+        # ctx.checkpoint() 主动提交，写锁只持有毫秒级。
+        async with session_scope() as s:
             task = await s.get(AgentTask, task_id)
+            if task is None:
+                return
             project = await s.get(Project, task.project_id)
             if project is None:
                 task.status = "FAILED"
